@@ -142,7 +142,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   Text(
                     _creatingAccount
                         ? 'Create your account'
-                        : 'Welcome to Talenook',
+                        : 'Welcome to Nookd',
                     textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.headlineSmall,
                   ),

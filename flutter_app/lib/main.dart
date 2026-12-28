@@ -33,7 +33,7 @@ class TalenookApp extends StatelessWidget {
         AppSettings.language,
       ]),
       builder: (context, _) => MaterialApp(
-        title: 'Talenook',
+        title: 'Nookd',
         debugShowCheckedModeBanner: false,
         theme: AppTheme.light(),
         darkTheme: AppTheme.dark(),

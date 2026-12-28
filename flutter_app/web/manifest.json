@@ -1,6 +1,6 @@
 {
-    "name": "booknest",
-    "short_name": "booknest",
+    "name": "Nookd",
+    "short_name": "Nookd",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#FAF6EF",

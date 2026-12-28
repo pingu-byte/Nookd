@@ -43,7 +43,7 @@ class TalenookAppBar extends StatelessWidget implements PreferredSizeWidget {
           ),
           const SizedBox(width: 8),
           Text(
-            'Talenook',
+            'Nookd',
             style: TextStyle(
               color: colors.primary,
               fontWeight: FontWeight.w800,

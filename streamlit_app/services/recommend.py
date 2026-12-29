@@ -1,107 +1,36 @@
-"""For you: embedding-based recommendations with a personal rating model.
+"""For you: personal picks, ranked the same way as in the phone app.
 
-1. Your books -> text (title, author, subjects, description) -> embeddings.
-2. Candidates: books sharing your top subjects/authors (Google Books first,
-   Open Library as a fallback), minus anything already on your shelf.
-3. Score each candidate:
-   - cosine similarity to your rating-weighted taste vector, and
-   - a predicted rating from a Ridge model trained on your own ratings
-     (only when you have enough ratings for it to beat a simple baseline).
-4. Rank by predicted rating (or by similarity when there's no model yet).
-
-See services/taste_model.py for the modelling details.
+1. Your books -> embeddings and genres (services/embeddings.py).
+2. TasteModel learns from your ratings and notes (services/taste_model.py).
+3. Candidates: books by authors and in genres you like (Google Books first,
+   Open Library as a fallback), drawn at random from your favourites so
+   every refresh is different.
+4. Candidates are embedded and ranked, with a little random "shake" so the
+   order is fresh while books the model likes a lot still come first.
 """
 
+import random
 import re
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
 
-import numpy as np
 import requests
 
-from services import book_details, db, google_books
+from services import book_details, google_books
 from services.book_search import HEADERS, SEARCH_URL, _parse
-from services.embeddings import embed_books
-from services.taste_model import MIN_RATINGS, fit_rating_model, labelled, taste_vector, taste_weights
+from services.embeddings import embed, lookup
+from services.taste_model import (
+    MIN_RATINGS, TasteModel, author_key, genre_key, labelled, search_weight, usable_genre,
+)
 
-WORK_URL = "https://openlibrary.org{key}.json"
-DUPLICATE_SIM = 0.80  # same author + this cosine similarity = same book
+DUPLICATE_SIM = 0.80   # same author + this cosine similarity = same book
+MAX_SHELF_BOOKS = 80   # most recent books used for learning
+PER_QUERY = 8          # candidates kept from each search
+SHAKE = 0.35           # how much randomness is added (in stars)
+PER_SECTION = 6
 FIELDS = "key,title,author_name,cover_i,number_of_pages_median,first_publish_year,subject"
 
-# Subjects that say nothing about taste
-SKIP = {
-    "fiction", "accessible book", "protected daisy", "in library",
-    "large type books", "open library staff picks", "general",
-}
 
-
-def _usable(subject):
-    s = subject.strip()
-    return (
-        s.lower() not in SKIP
-        and ":" not in s
-        and '"' not in s
-        and len(s) <= 40
-    )
-
-
-# ---------- Your shelf ----------
-
-def taste_profile(books):
-    """Hashable snapshot of the shelf books that say something about taste.
-
-    Each entry: (olid, title, author, status, rating). Empty = nothing to go on.
-    Used as the cache key for recommend(), so changing a rating refreshes it.
-    """
-    useful = {b["olid"] for b, _ in taste_weights(books) + labelled(books)}
-    return tuple(
-        (b["olid"], b["title"], b.get("author") or "", b["status"], float(b["rating"] or 0))
-        for b in books if b["olid"] in useful
-    )
-
-
-@lru_cache(maxsize=512)
-def _subjects(olid):
-    if not olid.startswith("/works/"):
-        return ()
-    try:
-        r = requests.get(WORK_URL.format(key=olid), headers=HEADERS, timeout=10)
-        r.raise_for_status()
-        return tuple(r.json().get("subjects", []))
-    except requests.RequestException:
-        return ()
-
-
-@lru_cache(maxsize=512)
-def _google_categories(olid):
-    """Google Books categories, e.g. ("Fiction / Thrillers / Psychological",)."""
-    if not google_books.is_google_id(olid):
-        return ()
-    try:
-        r = requests.get(
-            f"{google_books.VOLUMES_URL}/{olid[len(google_books.ID_PREFIX):]}",
-            params=google_books._params(), timeout=10,
-        )
-        r.raise_for_status()
-        cats = r.json().get("volumeInfo", {}).get("categories", [])
-    except (requests.RequestException, ValueError):
-        return ()
-    # "Fiction / Thrillers / Psychological" -> "Psychological thrillers"-ish leaf
-    return tuple(c.split("/")[-1].strip() for c in cats if c)
-
-
-def _enrich(book):
-    """Add subjects + description (both cached) to one of your books."""
-    b = dict(book)
-    b["subjects"] = _subjects(b["olid"]) or _google_categories(b["olid"])
-    try:
-        b["description"] = book_details.get_description(b)
-    except Exception:  # network trouble: title/author/subjects still work
-        b["description"] = ""
-    return b
-
-
-# ---------- Candidates ----------
+# ---------- Telling books apart ----------
 
 # Words that mark an edition, not a different book
 EDITION_WORDS = re.compile(
@@ -151,6 +80,8 @@ def _keys(book):
     return keys
 
 
+# ---------- Candidates ----------
+
 def _search_ol(query, limit):
     params = {"q": query, "limit": limit, "fields": FIELDS, "sort": "rating", "lang": "en"}
     r = requests.get(SEARCH_URL, params=params, headers=HEADERS, timeout=20)
@@ -164,10 +95,11 @@ def _search_ol(query, limit):
     return books
 
 
-def _google_en(query, limit):
+def _google_en(query, limit, start=0):
     """Google Books search, English editions only."""
     params = google_books._params(
         q=query, maxResults=min(limit, 40), printType="books", langRestrict="en",
+        startIndex=start,
     )
     r = requests.get(google_books.VOLUMES_URL, params=params, timeout=10)
     r.raise_for_status()
@@ -177,10 +109,12 @@ def _google_en(query, limit):
     ]
 
 
-def _search(google_query, ol_query, limit):
+def _search(google_query, ol_query, limit=40, start=0):
     """Google Books (comes with descriptions); Open Library if that fails."""
     try:
-        found = _google_en(google_query, limit)
+        found = _google_en(google_query, limit, start)
+        if len(found) < 6 and start:  # a later page can be nearly empty
+            found = _google_en(google_query, limit)
         if found:
             return found
     except (requests.RequestException, ValueError):
@@ -191,132 +125,168 @@ def _search(google_query, ol_query, limit):
         return []
 
 
-def top_subjects(mine, n=4):
-    scores = {}
-    for b, w in mine:
-        if w <= 0:
-            continue
-        for s in b["subjects"][:15]:
-            if _usable(s):
-                scores[s.strip()] = scores.get(s.strip(), 0) + w
-    return sorted(scores, key=scores.get, reverse=True)[:n]
+def draw(scores, pool, count):
+    """`count` names at random from the `pool` best; a higher score means a
+    better chance."""
+    best = sorted((k for k in scores if scores[k] > 0), key=lambda k: -scores[k])[:pool]
+    picked = []
+    while best and len(picked) < count:
+        name = random.choices(best, weights=[scores[k] for k in best])[0]
+        best.remove(name)
+        picked.append(name)
+    return picked
 
 
-def top_authors(mine, n=3):
-    scores = {}
-    for b, w in mine:
-        a = (b.get("author") or "").split(",")[0].strip()
-        if a and w >= 1:  # 4★ and up
-            scores[a] = scores.get(a, 0) + w
-    return sorted(scores, key=scores.get, reverse=True)[:n]
+def favourites(books):
+    """({author: score}, {genre: score}) for choosing what to search."""
+    authors, genres = {}, {}
+    names = {}  # "thrillers" -> "Thrillers"
+    for b in books:
+        w = search_weight(b)
+        author = (b["author"] or "").split(",")[0].strip()
+        if author:
+            authors[author] = authors.get(author, 0) + w
+        for g in b["genres"]:
+            if usable_genre(g):
+                name = names.setdefault(genre_key(g), g.strip())
+                genres[name] = genres.get(name, 0) + w
+    return authors, genres
 
 
-def gather_candidates(mine, owned_keys, per_query=30):
-    subjects, authors = top_subjects(mine), top_authors(mine)
-    queries = [(f'subject:"{s}"', f'subject:"{s}"') for s in subjects]
-    queries += [(f'inauthor:"{a}"', f'author:"{a}"') for a in authors]
-    sources = [("subject", s) for s in subjects] + [("author", a) for a in authors]
-
+def gather_candidates(books, owned_keys):
+    """Books to rank. Each remembers the search that found it in "source"."""
+    authors, genres = favourites(books)
+    queries = [("author", a, f'inauthor:"{a}"', f'author:"{a}"', 0) for a in draw(authors, 6, 3)]
+    queries += [
+        ("subject", g, f'subject:"{g}"', f'subject:"{g}"', random.randrange(3) * 20)
+        for g in draw(genres, 8, 3)
+    ]
     with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(lambda q: _search(q[0], q[1], per_query), queries))
+        results = list(pool.map(lambda q: _search(q[2], q[3], start=q[4]), queries))
 
-    candidates, seen = [], set(owned_keys)
-    for source, found in zip(sources, results):
+    out, seen = [], set(owned_keys)
+    for (kind, name, *_), found in zip(queries, results):
+        random.shuffle(found)
+        kept = 0
         for b in found:
             keys = _keys(b)
-            if b.get("cover_url") and keys and not keys & seen:
-                seen |= keys
-                b["source"] = source  # which query found it, for the feed's section titles
-                candidates.append(b)
-    return candidates
+            if not b.get("cover_url") or not keys or keys & seen:
+                continue
+            seen |= keys
+            out.append({**b, "source": (kind, name)})
+            kept += 1
+            if kept == PER_QUERY:
+                break
+    return out
 
 
-# ---------- Recommend ----------
+# ---------- Your books ----------
 
-def recommend(profile, limit=24):
-    """(recommendations, info) for a taste_profile() snapshot.
+def _with_details(book):
+    """Add categories, ISBN and description to a book the function hasn't seen."""
+    details = book_details.get_details(book)
+    try:
+        description = book.get("description") or book_details.get_description(book)
+    except Exception:  # title, author and genres still work
+        description = ""
+    return {**book, "subjects": details.get("subjects") or (),
+            "isbn": details.get("isbn"), "description": description}
 
-    Each recommendation is a book dict plus:
-      reason     - title of your liked book it is closest to
-      similarity - cosine similarity to your taste vector (-1..1)
-      predicted  - predicted rating 0.5-5, or None without a model
-      source     - ("subject", name) or ("author", name): the query that found it
-    info: mode ("model" | "cosine"), n_rated, min_ratings and, when a model
-    was trained, alpha / loo_mae / baseline_mae.
-    """
-    info = {"mode": "cosine", "n_rated": 0, "min_ratings": MIN_RATINGS}
-    shelf = [
-        dict(olid=o, title=t, author=a, status=s, rating=r)
-        for o, t, a, s, r in profile
+
+def _embedded(books, vectors):
+    """Only the books that have a vector, with vector and genres filled in."""
+    return [
+        {**b, "vector": vectors[b["olid"]][0], "genres": vectors[b["olid"]][1]}
+        for b in books if b["olid"] in vectors
     ]
-    if not shelf:
-        return [], info
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        shelf = list(pool.map(_enrich, shelf))
 
-    weighted = taste_weights(shelf)
-    rated = labelled(shelf)
-    info["n_rated"] = len(rated)
-
-    # Everything you own (all shelves), so it's never recommended
-    owned_keys = set().union(*(_keys(b) for b in db.list_books()))
-    cands = gather_candidates(weighted, owned_keys)
-    if not cands:
-        return [], info
-    db.catalog_insert_many(cands)  # keeps descriptions for the book page
-
-    # Embeddings (cached in the DB after the first run)
-    emb = embed_books(shelf + cands)
-    idx = {b["olid"]: i for i, b in enumerate(shelf)}
-    cand_emb = emb[len(shelf):]
-
-    # 1. Cosine similarity to the taste vector
-    w_emb = np.array([emb[idx[b["olid"]]] for b, _ in weighted])
-    taste = taste_vector(w_emb, [w for _, w in weighted])
-    if taste is None:
-        return [], info
-    similarity = cand_emb @ taste
-
-    liked = [b for b, w in weighted if w > 0]
-    liked_emb = np.array([emb[idx[b["olid"]]] for b in liked])
-    closest = (cand_emb @ liked_emb.T).argmax(axis=1)
-
-    # 2. Personal rating model
-    predicted = None
-    rated_emb = np.array([emb[idx[b["olid"]]] for b, _ in rated]) if rated else None
-    model = fit_rating_model(rated_emb, [r for _, r in rated]) if rated else None
-    if model:
-        info.update(alpha=model.alpha, loo_mae=model.loo_mae,
-                    baseline_mae=model.baseline_mae)
-        if model.useful:
-            info["mode"] = "model"
-            predicted = model.predict(cand_emb)
-
-    # 3. Rank: predicted rating first, similarity breaks ties
-    score = predicted + 0.01 * similarity if predicted is not None else similarity
-    order = np.argsort(-score)
-
-    # Drop other editions/translations: same author + nearly the same text,
-    # either as a book you own or as a better-ranked candidate
-    mine_by_author = {}
-    for b in shelf:
-        mine_by_author.setdefault(_author(b), []).append(emb[idx[b["olid"]]])
+def drop_other_editions(ranked, mine):
+    """Same author and nearly the same text as a book you own or a better pick."""
+    by_author = {}
+    for b in mine:
+        by_author.setdefault(author_key(b["author"]), []).append(b["vector"])
     kept = []
-    for i in order:
-        a = _author(cands[i])
-        same_author = mine_by_author.get(a, []) + [cand_emb[j] for j in kept if _author(cands[j]) == a]
-        if any(float(cand_emb[i] @ v) >= DUPLICATE_SIM for v in same_author):
+    for c in ranked:
+        same = by_author.setdefault(author_key(c["author"]), [])
+        if any(float(c["vector"] @ v) >= DUPLICATE_SIM for v in same):
             continue
-        kept.append(i)
-        if len(kept) == limit:
+        same.append(c["vector"])
+        kept.append(c)
+    return kept
+
+
+# ---------- The feed ----------
+
+def build_sections(ranked, mine, shelf):
+    """[(kind, name, books)]. Each book shows up in one section only."""
+    used, sections = set(), []
+
+    def add(kind, name, books, at_least=2):
+        picks = [b for b in books if b["olid"] not in used][:PER_SECTION]
+        if len(picks) >= at_least:
+            used.update(b["olid"] for b in picks)
+            sections.append((kind, name, picks))
+            return True
+        return False
+
+    add("top", "", ranked, at_least=1)
+    top, sections = sections, []
+
+    loved = list({b["title"] for b in mine if b["rating"] >= 4})
+    random.shuffle(loved)
+    for title in loved:
+        if add("because", title, [b for b in ranked if b["because"] == title]):
             break
 
-    out = []
-    for i in kept:
-        b = dict(cands[i])
-        b["reason"] = liked[closest[i]]["title"]
-        b["similarity"] = float(similarity[i])
-        b["predicted"] = float(predicted[i]) if predicted is not None else None
-        out.append(b)
-    return out, info
+    for kind, name in dict.fromkeys(b["source"] for b in ranked):
+        add(kind, name, [b for b in ranked if b["source"] == (kind, name)])
+
+    known = {author_key(b["author"]) for b in shelf}
+    add("discover", "", [b for b in ranked if author_key(b["author"]) not in known])
+
+    random.shuffle(sections)
+    return top + sections
+
+
+def rated_count(books):
+    """Books that count as rated: stars, or on Not for me."""
+    return len(labelled(books))
+
+
+def recommend(client, shelf, note_counts):
+    """(sections, info). `client` is the visitor's own Supabase client.
+
+    info has n_rated and, once the rating model is good enough to use,
+    loo_mae / baseline_mae / alpha.
+    """
+    info = {"n_rated": rated_count(shelf)}
+    if info["n_rated"] < MIN_RATINGS:
+        return [], info
+
+    useful = [
+        {**b, "notes": note_counts.get(b["id"], 0)} for b in shelf
+        if b["rating"] or b["status"] != "Want to read"
+    ][:MAX_SHELF_BOOKS]
+
+    vectors = lookup(client, [b["olid"] for b in useful])
+    unknown = [b for b in useful if b["olid"] not in vectors]
+    if unknown:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            vectors.update(embed(client, list(pool.map(_with_details, unknown))))
+    mine = _embedded(useful, vectors)
+
+    model = TasteModel.learn(mine)
+    if model is None:
+        return [], info
+    if model.useful_model:
+        m = model.useful_model
+        info.update(alpha=m.alpha, loo_mae=m.loo_mae, baseline_mae=m.baseline_mae)
+
+    owned_keys = set().union(*(_keys(b) for b in shelf))
+    found = gather_candidates(mine, owned_keys)
+    candidates = _embedded(found, embed(client, found))
+
+    ranked = drop_other_editions(model.rank(candidates), mine)
+    ranked.sort(key=lambda c: -(c["score"] + random.gauss(0, SHAKE)))
+    return build_sections(ranked, mine, shelf), info

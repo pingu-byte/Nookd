@@ -11,16 +11,22 @@ from config import APP_NAME
 from components.splash import show_splash
 from components.dashboard import dashboard
 from components.book_card import book_card
-from components.result_card import book_preview, result_card
-from components.book_page import book_page, open_book
+from components.auth_page import auth_page
+from components.book_page import book_page, close_book, open_book
 from components.search_dropdown import search_dropdown
-from components.common import cover, stars
+from components.common import ICONS, cover
+from components.community import close_view
 from components.feed import recs_tab
 from components.favicon import set_favicon
+from components.nearby import nearby_tab
+from components.profile import profile_tab
+from components.progress import progress
+from components.session_cookie import clear_session_cookie, save_session_cookie
+from components.store_links import store_links
 
-from services import db
+from services import auth, db
 from services.book_search import search_books, deep_search
-from services.i18n import t, LANGUAGES
+from services.i18n import KOREAN_ENABLED, LANGUAGES, t
 
 
 # -----------------------------------
@@ -34,13 +40,6 @@ st.set_page_config(
     page_icon=Image.open(BASE_DIR / "assets" / "images" / "talenook" / "iconOnly_transparent.png"),
     layout="wide",
 )
-
-ICONS = {
-    "Want to read": "🔖",
-    "Reading": "📖",
-    "Read": "✅",
-    "Not for me": "🚫",
-}
 
 EMPTY = {
     "Want to read": "Nothing here yet. Use the Search tab to find your next book.",
@@ -64,6 +63,36 @@ set_favicon()
 show_splash()
 db.init_db()
 
+# Signing out of a Google account: our cookie goes first, then Streamlit's
+if st.session_state.get("google_logout"):
+    if clear_session_cookie():
+        st.session_state.pop("google_logout")
+        st.logout()
+    st.stop()
+
+signed_in = auth.start()
+save_session_cookie()
+if not signed_in:
+    auth_page()
+    st.stop()
+
+# Load your shelf and profile first, so a connection problem shows one clear message
+try:
+    db.list_books()
+    db.profile()
+except Exception as error:
+    print(f"Could not reach Supabase: {error!r}")
+    st.error("Could not load your bookshelf. Check your connection and refresh the page.")
+    st.stop()
+
+# Your saved theme, once per visit
+if "theme_loaded" not in st.session_state:
+    st.session_state["theme_loaded"] = True
+    dark = db.profile().get("theme") == "dark"
+    if dark != bool(st.session_state.get("dark_mode")):
+        st.session_state["dark_mode"] = dark
+        st.rerun()
+
 if "flash" in st.session_state:
     st.toast(st.session_state.pop("flash"))
 
@@ -80,27 +109,18 @@ def close_shelf():
     st.session_state["open_shelf"] = None
 
 
-def progress_pct(book):
-    pages = book.get("pages") or 0
-    current = book.get("pages_read") or 0  # check this key name in book_card.py
-    return min(100, int(current / pages * 100)) if pages else 0
-
 def shelf_stack(items):
     """Overlapping cover thumbnails, like Goodreads."""
-    html = ""
+    covers = ""
     for i, b in enumerate(items[:3]):
         if b.get("cover_url"):
-            html += f'<img src="{b["cover_url"]}" style="--i:{i}">'
+            covers += f'<img src="{html.escape(b["cover_url"])}" style="--i:{i}">'
         else:
-            html += f'<div class="stack-ph" style="--i:{i}">📖</div>'
-    if not html:
-        html = '<div class="stack-empty">＋</div>'
-    return f'<div class="stack">{html}</div>'
+            covers += f'<div class="stack-ph" style="--i:{i}">📖</div>'
+    if not covers:
+        covers = '<div class="stack-empty">＋</div>'
+    return f'<div class="stack">{covers}</div>'
 
-
-def open_reading_editor(shelf_id):
-    st.session_state["open_shelf"] = "Reading"
-    st.session_state[f"expander_open_{shelf_id}"] = True
 
 def reading_card(book):
     with st.container(border=True, key=f"bookcard_{book['id']}"):
@@ -112,20 +132,13 @@ def reading_card(book):
             cover(book["cover_url"])
 
         with c2:
-            pct = progress_pct(book)
-            st.markdown(f"**{book['title']}**")
-            st.caption(book["author"] or t("Unknown author"))
             st.markdown(
-                f'<div class="pbar"><div style="width:{pct}%"></div></div>'
-                f'<div class="meta">{t("{pct}% complete", pct=pct)}</div>',
+                f'<div class="card-title">{html.escape(book["title"])}</div>'
+                f'<div class="meta">{html.escape(book["author"] or t("Unknown author"))}</div>',
                 unsafe_allow_html=True,
             )
-            st.button(
-                t("Update progress / shelf"),
-                key=f"upd_{book['olid']}",
-                on_click=open_reading_editor,
-                args=(book["id"],),
-            )
+        progress(book, "home")
+
 
 def add_from_search(book, status, slug):
     st.session_state[f"full_{slug}"] = False
@@ -193,7 +206,7 @@ def shelf_tab():
     current = st.session_state.get("open_shelf")
 
     if st.session_state.get("open_book"):
-        book_page(st.session_state["open_book"])
+        book_page(st.session_state["open_book"], close_book, "shelf")
         return
 
     # ---- A single shelf is open ----
@@ -312,6 +325,7 @@ def set_flag(name, value):
 
 
 def pick_book(book):
+    close_view("search")
     st.session_state["selected_book"] = book
 
 def close_preview():
@@ -337,8 +351,7 @@ def search_tab():
 
     selected = st.session_state.get("selected_book")
     if selected:
-        st.button(t("← Back to results"), key="search_back", on_click=close_preview)
-        book_preview(selected, selected["olid"] in owned)
+        book_page(selected, close_preview, "search", t("← Back to results"))
         return
 
     if len(term) < 3:
@@ -373,19 +386,25 @@ def icon_uri(filename):
 # 4. MAIN PAGE
 # -----------------------------------
 
+def save_theme():
+    db.save_profile(theme="dark" if st.session_state["dark_mode"] else "light")
+
+
 with st.popover("", icon=":material/settings:", key="theme_btn"):
     st.markdown(f"**{t('Settings')}**")
-    st.radio(
-        t("Language"),
-        list(LANGUAGES),
-        format_func=LANGUAGES.get,
-        key="lang",
-        horizontal=True,
-    )
-    st.toggle(t("Dark mode"), key="dark_mode")
+    if KOREAN_ENABLED:
+        st.radio(
+            t("Language"),
+            list(LANGUAGES),
+            format_func=LANGUAGES.get,
+            key="lang",
+            horizontal=True,
+        )
+    st.toggle(t("Dark mode"), key="dark_mode", on_change=save_theme)
+    st.button(t("Sign out"), key="settings_sign_out", icon=":material/logout:", on_click=auth.sign_out)
 
 def go_home():
-    for k in ("open_book", "open_shelf", "selected_book"):
+    for k in ("open_book", "open_shelf", "selected_book", "feed_open"):
         st.session_state.pop(k, None)
     st.session_state["main_tabs"] = t("📚 My Bookshelf")
 
@@ -407,11 +426,15 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-tab_shelf, tab_search, tab_recs, tab_dash = st.tabs([
+store_links()
+
+tab_shelf, tab_search, tab_recs, tab_nearby, tab_dash, tab_profile = st.tabs([
     t("📚 My Bookshelf"),
     t("🔎 Search books"),
     t("✨ For you"),
+    t("📍 Nearby"),
     t("📊 Dashboard"),
+    t("👤 Profile"),
 ], key="main_tabs", on_change="rerun")
 
 with tab_shelf:
@@ -420,8 +443,19 @@ with tab_shelf:
 with tab_search:
     search_tab()
 
-with tab_recs:
-    recs_tab()
+# These load only when you open them
+if tab_recs.open:
+    with tab_recs:
+        recs_tab()
 
-with tab_dash:
-    dashboard(db.list_books(), db.reading_by_day())
+if tab_nearby.open:
+    with tab_nearby:
+        nearby_tab()
+
+if tab_dash.open:
+    with tab_dash:
+        dashboard(db.list_books(), db.reading_by_day())
+
+if tab_profile.open:
+    with tab_profile:
+        profile_tab()

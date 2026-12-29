@@ -737,3 +737,37 @@ div[data-testid="stFormSubmitButton"] > button:hover {
 [class*="st-key-feedrate_"] {
     margin-top: 0.3rem;
 }
+
+
+/* ---------- App Store / Google Play buttons ---------- */
+.store-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.stApp .store-btn,
+.stApp .store-btn:hover {
+    display: flex;
+    flex-direction: column;
+    min-width: 140px;
+    padding: 8px 18px;
+    border: 1px solid var(--primary);
+    border-radius: 12px;
+    background: var(--primary);
+    color: #FAF6EF;
+    line-height: 1.25;
+    text-decoration: none;
+}
+
+.store-btn small { font-size: 0.72rem; opacity: 0.85; }
+.store-btn span { font-weight: 600; }
+
+/* No link yet */
+.stApp .store-soon,
+.stApp .store-soon:hover {
+    border: 1px dashed var(--muted);
+    background: transparent;
+    color: var(--muted);
+}

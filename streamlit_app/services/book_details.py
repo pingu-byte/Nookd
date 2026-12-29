@@ -10,6 +10,7 @@ Results are saved in the catalog, so each book is fetched at most once.
 import re
 
 import requests
+import streamlit as st
 
 from services import db, google_books
 from services.book_search import HEADERS
@@ -69,3 +70,27 @@ def get_description(book):
     if desc or not failed:
         db.set_description(olid, desc)
     return desc
+
+
+@st.cache_data(ttl=24 * 3600, max_entries=2000, show_spinner=False)
+def _details(olid):
+    """Raises on a network error, so only real answers are remembered."""
+    if google_books.is_google_id(olid):
+        return google_books.get_volume(olid)
+    r = requests.get(f"{OPEN_LIBRARY_URL}{olid}.json", headers=HEADERS, timeout=10)
+    r.raise_for_status()
+    work = r.json()
+    return {
+        "subtitle": work.get("subtitle"),
+        "published": work.get("first_publish_date"),
+        "subjects": tuple(work.get("subjects") or ())[:8],
+    }
+
+
+def get_details(book):
+    """Subtitle, publisher, publish date, language, ISBN and categories.
+    Anything can be missing; {} if the lookup failed."""
+    try:
+        return _details(book["olid"])
+    except (requests.RequestException, ValueError):
+        return {}

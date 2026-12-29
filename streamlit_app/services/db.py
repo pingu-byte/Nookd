@@ -1,19 +1,34 @@
-"""SQLite storage: a shared book catalog + the user's own shelf."""
+"""Storage.
+
+Your shelves, ratings, progress and notes live in Supabase, in the same tables
+as the phone app (user_books, book_notes, reading_logs, profiles), so both
+always show the same thing.
+
+The SQLite file only remembers books people searched for, to make search
+faster. It holds nothing personal, and it's fine if a server restart deletes it.
+"""
 
 import sqlite3
+import time
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import streamlit as st
+
+from services import auth, supa
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "bookshelf.db"
 STATUSES = ["Want to read", "Reading", "Read", "Not for me"]
+RATED_SHELVES = ("Read", "Not for me")  # where you can give stars, like the app
+KEEP_SECONDS = 60  # how long to reuse the loaded shelf before asking again
+PAGE_SIZE = 1000   # Supabase sends at most 1000 rows at a time
 
-SHELF_SELECT = """
-    SELECT s.id, s.status, s.pages, s.pages_read, s.rating, s.notes,
-           s.added_on, s.started_on, s.finished_on,
-           c.olid, c.title, c.author, c.cover_url, c.year
-    FROM shelf s JOIN catalog c ON c.id = s.catalog_id
-"""
+SHELF_COLUMNS = (
+    "id, status, pages, pages_read, rating, added_on, started_on, finished_on, "
+    "share_notes, books!inner(olid, title, author, cover_url, pages, year, description)"
+)
 
 
 def _connect():
@@ -31,65 +46,31 @@ def _run(sql, params=(), fetch=False):
 
 
 def init_db():
+    """Create the search cache if it isn't there yet."""
     with closing(_connect()) as conn:
-        conn.executescript("""
-            -- Every book people can find when searching
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS catalog (
-                id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                olid      TEXT UNIQUE NOT NULL,   -- Open Library work id
-                title     TEXT NOT NULL,
-                author    TEXT DEFAULT '',
-                cover_url TEXT DEFAULT '',
-                pages     INTEGER DEFAULT 0,
-                year      INTEGER
-            );
-
-            -- Only the books the user put on their shelf
-            CREATE TABLE IF NOT EXISTS shelf (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                catalog_id  INTEGER UNIQUE NOT NULL REFERENCES catalog(id),
-                status      TEXT NOT NULL DEFAULT 'Want to read',
+                olid        TEXT UNIQUE NOT NULL,   -- "gb:<id>" or Open Library id
+                title       TEXT NOT NULL,
+                author      TEXT DEFAULT '',
+                cover_url   TEXT DEFAULT '',
                 pages       INTEGER DEFAULT 0,
-                pages_read  INTEGER DEFAULT 0,
-                rating      INTEGER DEFAULT 0,    -- 0 = not rated
-                notes       TEXT DEFAULT '',
-                added_on    TEXT,
-                started_on  TEXT,
-                finished_on TEXT
-            );
-
-            -- One row per progress change: feeds the dashboard heatmap
-            CREATE TABLE IF NOT EXISTS reading_log (
-                id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                shelf_id INTEGER NOT NULL,
-                day      TEXT NOT NULL,
-                pages    INTEGER NOT NULL
-            );
+                year        INTEGER,
+                description TEXT                    -- NULL = not fetched yet
+            )
         """)
-
-        # One-time: give books that already have progress a starting entry
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
-            conn.execute("""
-                INSERT INTO reading_log (shelf_id, day, pages)
-                SELECT id, COALESCE(finished_on, started_on, added_on), pages_read
-                FROM shelf
-                WHERE pages_read > 0
-            """)
-            conn.execute("PRAGMA user_version = 1")
-
-        # v2: book descriptions (NULL = not fetched yet, '' = none found)
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(catalog)")}
-            if "description" not in cols:
-                conn.execute("ALTER TABLE catalog ADD COLUMN description TEXT")
-            conn.execute("PRAGMA user_version = 2")
+        # A file made by an older version may not have this column
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(catalog)")}
+        if "description" not in columns:
+            conn.execute("ALTER TABLE catalog ADD COLUMN description TEXT")
         conn.commit()
 
 
-# ---------- Catalog ----------
+# ---------- Catalog (search cache) ----------
 
 def catalog_insert_many(books):
-    """Insert books into the cataloge and fill missing page counts."""
+    """Insert books into the catalog and fill missing page counts."""
     rows = [
         (b["olid"], 
          b["title"], 
@@ -167,74 +148,171 @@ def search_catalog(query, limit=12):
     )
 
 
-# ---------- Shelf ----------
+# ---------- Shelf (Supabase) ----------
+
+def _table(name):
+    return supa.client().table(name)
+
+
+def today():
+    """Today's date where the visitor is (the server may be elsewhere)."""
+    try:
+        return datetime.now(ZoneInfo(st.context.timezone)).date()
+    except Exception:
+        return date.today()
+
+
+def _all_rows(query):
+    """Every row of a query, page by page."""
+    rows = []
+    while True:
+        part = query().range(len(rows), len(rows) + PAGE_SIZE - 1).execute().data
+        rows += part
+        if len(part) < PAGE_SIZE:
+            return rows
+
+
+def _book(row):
+    """One user_books row (with its book) -> the book dict the site uses."""
+    b = row["books"]
+    return {
+        "id": row["id"],
+        "status": row["status"],
+        "pages": row["pages"] or b["pages"] or 0,
+        "pages_read": row["pages_read"] or 0,
+        "rating": float(row["rating"] or 0),
+        "added_on": row["added_on"],
+        "started_on": row["started_on"],
+        "finished_on": row["finished_on"],
+        "share_notes": bool(row.get("share_notes")),
+        "olid": b["olid"],
+        "title": b["title"],
+        "author": b["author"] or "",
+        "cover_url": b["cover_url"] or "",
+        "year": b["year"],
+        "description": b["description"],
+    }
+
+
+def forget_shelf():
+    """Load the shelf from Supabase again next time it's needed."""
+    st.session_state.pop("shelf_books", None)
+
 
 def list_books():
-    return _run(SHELF_SELECT + " ORDER BY s.added_on DESC, s.id DESC", fetch=True)
+    """Everything on your shelves, newest first."""
+    saved = st.session_state.get("shelf_books")
+    if saved and time.time() - saved[0] < KEEP_SECONDS:
+        return saved[1]
+    rows = _all_rows(
+        lambda: _table("user_books").select(SHELF_COLUMNS)
+        .eq("user_id", auth.user_id())
+        .order("created_at", desc=True).order("id", desc=True)
+    )
+    books = [_book(r) for r in rows]
+    st.session_state["shelf_books"] = (time.time(), books)
+    return books
 
 
 def get_book(shelf_id):
-    rows = _run(SHELF_SELECT + " WHERE s.id = ?", (shelf_id,), fetch=True)
-    return rows[0] if rows else None
+    return next((b for b in list_books() if b["id"] == shelf_id), None)
+
+
+def entry_for(olid):
+    """Your shelf entry for a book, or None if it's not on a shelf."""
+    return next((b for b in list_books() if b["olid"] == olid), None)
+
+
+def _catalog_id(book):
+    """The book's id in the shared books table, adding it the first time."""
+    def find():
+        rows = _table("books").select("id, pages").eq("olid", book["olid"]).execute().data
+        return rows[0] if rows else None
+
+    found = find()
+    if found:
+        return found
+    try:
+        return _table("books").insert({
+            "olid": book["olid"],
+            "title": book["title"],
+            "author": book.get("author") or "",
+            "cover_url": book.get("cover_url") or "",
+            "pages": book.get("pages") or 0,
+            "year": book.get("year"),
+            "description": book.get("description") or None,
+        }).execute().data[0]
+    except Exception:
+        found = find()  # someone else added it at the same moment
+        if found:
+            return found
+        raise
 
 
 def add_book(book, status):
-    """Put a catalog book on the shelf. Returns None if already there."""
-    catalog_insert_many([book])
-    cat = _run(
-        "SELECT id, pages FROM catalog WHERE olid = ?", (book["olid"],), fetch=True
-    )[0]
-
-    if _run("SELECT id FROM shelf WHERE catalog_id = ?", (cat["id"],), fetch=True):
+    """Put a book on a shelf. Returns None if it's already on one."""
+    if entry_for(book["olid"]):
         return None
+    row = _catalog_id(book)
+    pages = book.get("pages") or row["pages"] or 0
+    day = today().isoformat()
+    added = _table("user_books").insert({
+        "user_id": auth.user_id(),
+        "book_id": row["id"],
+        "status": status,
+        "pages": pages,
+        "pages_read": pages if status == "Read" else 0,
+        "added_on": day,
+        "started_on": day if status in ("Reading", "Read") else None,
+        "finished_on": day if status == "Read" else None,
+    }).execute().data[0]
+    forget_shelf()
+    return added["id"]
 
-    today = date.today().isoformat()
-    pages = cat["pages"] or 0
 
-    return _run(
-        """INSERT INTO shelf
-           (catalog_id, status, pages, pages_read, added_on, started_on, finished_on)
-           VALUES (?,?,?,?,?,?,?)""",
-        (
-            cat["id"], status, pages,
-            pages if status == "Read" else 0,
-            today,
-            today if status in ("Reading", "Read") else None,
-            today if status == "Read" else None,
-        ),
-    )
+def _update(shelf_id, **values):
+    _table("user_books").update(values).eq("id", shelf_id).execute()
+    forget_shelf()
 
 
-def update_book(shelf_id, status, pages, pages_read, rating, notes):
-    row = get_book(shelf_id)
-    today = date.today().isoformat()
-    old_pages_read = row["pages_read"] or 0
-
-    if status == "Read" and pages:
-        pages_read = pages
+def move_book(book, status):
+    """Move a book to another shelf, with sensible dates and progress."""
+    day = today().isoformat()
+    pages_read, started = book["pages_read"], book["started_on"]
     if status == "Want to read":
-        pages_read = 0
-
-    if status == "Want to read":
-        started = None
-    elif status == "Not for me":
-        started = row["started_on"]
-    else:
-        started = row["started_on"] or today
-    finished = (row["finished_on"] or today) if status == "Read" else None
-
-    _run(
-        """UPDATE shelf SET status=?, pages=?, pages_read=?, rating=?, notes=?,
-           started_on=?, finished_on=? WHERE id=?""",
-        (status, pages, pages_read, rating, notes, started, finished, shelf_id),
+        pages_read, started = 0, None
+    elif status != "Not for me":
+        started = started or day
+    if status == "Read":
+        pages_read = book["pages"] or pages_read
+    _update(
+        book["id"],
+        status=status,
+        pages=max(book["pages"], pages_read),
+        pages_read=pages_read,
+        started_on=started,
+        finished_on=(book["finished_on"] or day) if status == "Read" else None,
     )
+    # Finishing a book you were reading: the last pages were read today
+    if book["status"] == "Reading" and status == "Read":
+        log_reading(book["id"], pages_read - book["pages_read"])
 
-    log_reading(shelf_id, (pages_read or 0) - old_pages_read)
+
+def rate_book(book, rating):
+    """0 = not rated, otherwise 0.5 to 5 in half steps."""
+    _update(book["id"], rating=rating or 0)
+
+
+def update_progress(book, page):
+    """Save the page you're on, and count the pages you read today."""
+    page = max(0, min(int(page), book["pages"] or 100000))
+    _update(book["id"], pages=book["pages"], pages_read=page)
+    log_reading(book["id"], page - book["pages_read"])
 
 
 def delete_book(shelf_id):
-    _run("DELETE FROM reading_log WHERE shelf_id = ?", (shelf_id,))
-    _run("DELETE FROM shelf WHERE id = ?", (shelf_id,))
+    _table("user_books").delete().eq("id", shelf_id).execute()
+    forget_shelf()
 
 
 # ---------- Reading log ----------
@@ -242,16 +320,132 @@ def delete_book(shelf_id):
 def log_reading(shelf_id, delta):
     """Record pages read today (negative if the page number was corrected down)."""
     if delta:
-        _run(
-            "INSERT INTO reading_log (shelf_id, day, pages) VALUES (?, ?, ?)",
-            (shelf_id, date.today().isoformat(), delta),
-        )
+        _table("reading_logs").insert({
+            "user_id": auth.user_id(),
+            "user_book_id": shelf_id,
+            "day": today().isoformat(),
+            "pages": delta,
+        }).execute()
 
 
 def reading_by_day():
     """{'2026-12-05': 42, ...}: pages read per day."""
-    rows = _run(
-        "SELECT day, SUM(pages) AS pages FROM reading_log GROUP BY day",
-        fetch=True,
+    totals = {}
+    for r in _all_rows(lambda: _table("reading_logs").select("day, pages").order("id")):
+        totals[r["day"]] = totals.get(r["day"], 0) + r["pages"]
+    return {day: max(pages, 0) for day, pages in totals.items()}
+
+
+# ---------- My notes ----------
+
+def notes_for(shelf_id):
+    """Your notes for one book, in page order. Notes with no page come last."""
+    return (
+        _table("book_notes").select("id, body, page, created_at")
+        .eq("user_book_id", shelf_id)
+        .order("page", nullsfirst=False).order("created_at")
+        .execute().data
     )
-    return {r["day"]: max(r["pages"], 0) for r in rows}
+
+
+def add_note(shelf_id, body, page=None):
+    _table("book_notes").insert(
+        {"user_book_id": shelf_id, "body": body.strip(), "page": page}
+    ).execute()
+
+
+def edit_note(note_id, body, page=None):
+    _table("book_notes").update({
+        "body": body.strip(),
+        "page": page,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("id", note_id).execute()
+
+
+def delete_note(note_id):
+    _table("book_notes").delete().eq("id", note_id).execute()
+
+
+def note_counts():
+    """{shelf id: how many notes you wrote}, for the For you tab."""
+    counts = {}
+    for r in _all_rows(lambda: _table("book_notes").select("user_book_id").order("id")):
+        counts[r["user_book_id"]] = counts.get(r["user_book_id"], 0) + 1
+    return counts
+
+
+# ---------- Community ----------
+# Other readers' names and ids never leave the database: these functions
+# only return the words, the page or stars, and nothing about who wrote them.
+
+def _call(name, **params):
+    return supa.client().rpc(name, params).execute().data
+
+
+def set_share_notes(shelf_id, on):
+    _update(shelf_id, share_notes=on)
+
+
+def readers_notes(shelf_id):
+    return _call("readers_notes", p_user_book_id=shelf_id)
+
+
+def report_note(note_id):
+    _call("report_note", p_note_id=note_id)
+
+
+def readers_comments(shelf_id):
+    return _call("book_comments_for", p_user_book_id=shelf_id)
+
+
+def my_comment(shelf_id):
+    rows = (
+        _table("book_comments").select("id, body, spoiler")
+        .eq("user_book_id", shelf_id).execute().data
+    )
+    return rows[0] if rows else None
+
+
+def save_comment(shelf_id, existing, body, spoiler):
+    values = {"body": body.strip(), "spoiler": spoiler}
+    if existing:
+        values["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _table("book_comments").update(values).eq("id", existing["id"]).execute()
+    else:
+        _table("book_comments").insert({"user_book_id": shelf_id, **values}).execute()
+
+
+def delete_comment(comment_id):
+    _table("book_comments").delete().eq("id", comment_id).execute()
+
+
+def report_comment(comment_id):
+    _call("report_comment", p_comment_id=comment_id)
+
+
+def mark_spoiler(comment_id):
+    _call("mark_spoiler", p_comment_id=comment_id)
+
+
+def hide_reader(note_id=None, comment_id=None):
+    """Hide everything from the writer of a note or comment, for you only."""
+    if note_id is not None:
+        _call("hide_reader", p_note_id=note_id)
+    else:
+        _call("hide_reader", p_comment_id=comment_id)
+
+
+# ---------- Profile ----------
+
+def profile():
+    """Your name, photo and theme."""
+    if "profile" not in st.session_state:
+        rows = _table("profiles").select("*").eq("id", auth.user_id()).execute().data
+        st.session_state["profile"] = rows[0] if rows else {}
+    return st.session_state["profile"]
+
+
+def save_profile(**values):
+    rows = _table("profiles").update(values).eq("id", auth.user_id()).execute().data
+    if rows:
+        st.session_state["profile"] = rows[0]

@@ -1,20 +1,20 @@
 """Google Books search.
-
+ 
 The API key is read from .streamlit/secrets.toml (GOOGLE_BOOKS_API_KEY).
 Without a key Google Books shares a tiny public quota that is often used
 up, so the app falls back to Open Library when Google fails.
 """
-
+ 
 import html
 import os
 import re
-
+ 
 import requests
-
+ 
 VOLUMES_URL = "https://www.googleapis.com/books/v1/volumes"
 ID_PREFIX = "gb:"  # Google books are stored in the catalog as "gb:<volume id>"
-
-
+ 
+ 
 def api_key():
     """Key from Streamlit secrets, or the GOOGLE_BOOKS_API_KEY env variable."""
     try:
@@ -23,36 +23,36 @@ def api_key():
     except Exception:  # no secrets.toml, or not running inside Streamlit
         key = ""
     return key or os.environ.get("GOOGLE_BOOKS_API_KEY", "")
-
-
+ 
+ 
 def is_google_id(book_id):
     return bool(book_id) and book_id.startswith(ID_PREFIX)
-
-
+ 
+ 
 def _params(**extra):
     key = api_key()
     return {**extra, "key": key} if key else extra
-
-
+ 
+ 
 def _cover(info):
     links = info.get("imageLinks") or {}
     url = links.get("thumbnail") or links.get("smallThumbnail") or ""
     return url.replace("http://", "https://", 1)
-
-
+ 
+ 
 def _year(info):
     date = info.get("publishedDate") or ""
     return int(date[:4]) if date[:4].isdigit() else None
-
-
+ 
+ 
 def clean_html(text):
     """Google descriptions can contain <p>, <br>, <b> etc."""
     text = re.sub(r"<\s*(br|/p)\s*/?>", "\n\n", text or "", flags=re.I)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
-
-
+ 
+ 
 def parse(item):
     """One Google Books volume -> the same book dict the rest of the app uses."""
     info = item.get("volumeInfo", {})
@@ -65,25 +65,46 @@ def parse(item):
         "year": _year(info),
         "description": clean_html(info.get("description")),
         "avg_rating": info.get("averageRating"),
-        "ratings_count": info.get("ratingsCount") or 0, 
+        "ratings_count": info.get("ratingsCount") or 0,
+        "subjects": _categories(info),
+        "isbn": _isbn(info),
     }
-
-
+ 
+ 
+def _categories(info):
+    """["Fiction / Thrillers / Suspense"] -> ("Fiction", "Thrillers", "Suspense")."""
+    parts = [p.strip() for c in info.get("categories") or [] for p in c.split(" / ")]
+    return tuple(dict.fromkeys(p for p in parts if p))
+ 
+ 
+def _isbn(info):
+    ids = {i.get("type"): i.get("identifier") for i in info.get("industryIdentifiers") or []}
+    return ids.get("ISBN_13") or ids.get("ISBN_10")
+ 
+ 
 def search(query, limit=20):
     params = _params(q=query, maxResults=min(limit, 40), printType="books")
     r = requests.get(VOLUMES_URL, params=params, timeout=10)
     r.raise_for_status()
     return [parse(i) for i in r.json().get("items", []) if i.get("id")]
-
-
+ 
+ 
 def get_volume(book_id):
     """Full details for one book (book_id is "gb:<volume id>")."""
     volume_id = book_id[len(ID_PREFIX):]
     r = requests.get(f"{VOLUMES_URL}/{volume_id}", params=_params(), timeout=10)
     r.raise_for_status()
-    return parse(r.json())
-
-
+    item = r.json()
+    info = item.get("volumeInfo", {})
+    return {
+        **parse(item),
+        "subtitle": info.get("subtitle"),
+        "publisher": info.get("publisher"),
+        "published": info.get("publishedDate"),
+        "language": info.get("language"),
+    }
+ 
+ 
 def find_description(title, author):
     """Description for a book we only know by title/author (Open Library books)."""
     if not title:
@@ -99,7 +120,7 @@ def find_description(title, author):
         if desc:
             return clean_html(desc)
     return ""
-
+ 
 def find_rating(title, author):
     """(average, count) from the best Google match by title/author, or None."""
     if not title:
@@ -115,3 +136,4 @@ def find_rating(title, author):
         if info.get("ratingsCount"):
             return info["averageRating"], info["ratingsCount"]
     return None
+ 

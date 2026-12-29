@@ -9,11 +9,11 @@ import streamlit as st
 
 from config import APP_NAME, TAGLINE, SUBTAGLINE
 
-ASSETS = Path(__file__).resolve().parent.parent / "assets" / "images" / "talenook"
+ASSETS = Path(__file__).resolve().parent.parent / "assets" / "images" / "nookd"
 
-def _logo_uri():
+def logo_uri():
     data = base64.b64encode(
-        (ASSETS / "Talenook-noBuffer.png").read_bytes()
+        (ASSETS / "FullLogo_Transparent_NoBuffer.png").read_bytes()
     ).decode()
     return f"data:image/png;base64,{data}"
 
@@ -62,7 +62,7 @@ def show_splash(seconds=2.8):
     slot = st.empty()
     slot.markdown(
         '<div class="splash">'
-        f'<img class="splash-logo" src="{_logo_uri()}" alt="{html.escape(APP_NAME)}">'
+        f'<img class="splash-logo" src="{logo_uri()}" alt="{html.escape(APP_NAME)}">'
         f'<div class="splash-tag">{html.escape(TAGLINE)}</div>'
         f'<div class="splash-tag">{html.escape(SUBTAGLINE)}</div>'
         '<div class="splash-rule"></div>'

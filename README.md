@@ -1,14 +1,19 @@
-# 📚 TaleNook
+# 📚 Nookd
 
 *Your reading journey, at your own pace. No pressure. Just stories.*
 
-TaleNook is a personal reading tracker.
+Nookd is a personal reading tracker.
 Find books, put them on your shelves, track your progress, rate what you read,
 and see your reading stats, in English or Korean, in light or dark mode.
 
 Built with [Streamlit](https://streamlit.io), [Flutter](https://flutter.dev/), and [Supabase](https://supabase.com/) (login, database, Edge Functions).
 
-## Running it
+Nookd comes as a **phone app** (Flutter, in `flutter_app/`) and a **website** (Streamlit, in
+`streamlit_app/`). Both use the same account, so your shelves, ratings, progress and notes match.
+
+## Running the app
+
+(For the website, see [Getting started](#-getting-started).)
 
 ```
 flutter run --dart-define-from-file=supabase.env.json
@@ -91,12 +96,12 @@ Click any book on your shelves to open its page:
 - **Your rating:** hover over the stars and click. The left half of a star gives a half star (4.5 ★).
   Click your rating again to clear it.
 - **About this book:** the description, fetched once and cached.
-- **Reading progress** (app): on books you're reading, update your page in one line.
-- **My notes** (app): notes are sorted by page, and the ⋮ menu has **Copy**.
-- **Get this book** (app): on Want to read and books not on a shelf. Amazon, Kindle,
+- **Reading progress**: on books you're reading, update your page in one line.
+- **My notes**: notes are sorted by page, and the ⋮ menu has **Copy**.
+- **Get this book**: on Want to read and books not on a shelf. Amazon, Kindle,
   Barnes & Noble and Bookshop.org in the US, Amazon.ca and Indigo in Canada,
   plus **Find it in a store nearby**.
-- **Community** (app): on Reading, Read and Not for me, at the bottom of the page.
+- **Community**: on Reading, Read and Not for me, at the bottom of the page.
   It's quiet on purpose: no names, no likes, no replies.
   - **Readers' notes:** turn on sharing for a book and your notes for it are shared
     without your name. If you're still reading, you only see notes up to your page.
@@ -104,7 +109,7 @@ Click any book on your shelves to open its page:
     them (the writer ticks the box, or two readers mark it). Report or hide anything
     you don't want to see; three reports hide it for everyone.
 
-### 🗺 Nearby (app)
+### 🗺 Nearby
 A map of bookstores near you (Google Maps, with places from the Google Places API
 through the `nearby-bookstores` Edge Function), with a list showing each store's distance
 and address. **Directions** opens Apple Maps on iPhone and Google Maps on Android. Opened from a
@@ -246,14 +251,25 @@ books finished per month, your rating spread, and your most-read authors.
 
 ### ⚙ Settings
 The gear icon in the top-left opens:
-- **Language:** English / 한국어. The whole interface switches to Korean.
+- **Language:** English / 한국어. The whole interface switches to Korean (hidden for the first release).
 - **Dark mode:** a warm dark theme.
 - **Show tab names** (app, Profile → Settings): turn it off for icons only.
 
 The Flutter app's first release is **English only (US and Canada)**. Korean is still in
 `lib/l10n/tr.dart`, just hidden: set `AppSettings.koreanEnabled = true` to bring it back.
+On the website, set `KOREAN_ENABLED = True` in `services/i18n.py`.
+
+### 🔐 Accounts
+Sign in with email and password or with Google, in the app and on the website. Each reader only
+sees their own shelves. On the website, **Coming soon** badges for the App Store and Google Play
+turn into links once `APP_STORE_URL` and `GOOGLE_PLAY_URL` are filled in in `config.py`.
 
 ### 🤖 How "For you" works (machine learning)
+
+> **Since the website update, "For you" on the website works like the app:** gte-small embeddings
+> from the `embed-books` Edge Function, with ratings, notes, authors and genres in the ranking.
+> See [Recommendations (ML)](#recommendations-ml--how-the-for-you-tab-works).
+> The rest of this section describes the first Streamlit version (v5.0), which ran a local model.
 
 "For you" is a small personal recommender. It learns your taste from your own
 shelf and ratings, without any other users' data. Everything runs locally on CPU.
@@ -342,10 +358,10 @@ vector, and the caption tells you how many more books to rate.
 
 | File | What it does |
 |---|---|
-| `services/embeddings.py` | Loads MiniLM, builds book text, embeds in batches, caches vectors in SQLite |
-| `services/taste_model.py` | Labels, taste weights and vector, `RidgeCV` model with LOO evaluation |
+| `services/embeddings.py` | Builds book text and gets embeddings and genres from `embed-books` |
+| `services/taste_model.py` | Ridge model with LOO evaluation, taste vector, author, genre and note signals |
 | `services/recommend.py` | Candidate search, English filter, scoring, ranking, edition dedupe |
-| `components/rec_card.py` | Card with predicted rating and "Similar to" |
+| `components/feed.py` | The For you tab: rows of picks with predicted ratings |
 
 #### Ideas for next steps
 - Add simple features next to the embeddings (log page count, publication year, public rating).
@@ -356,35 +372,36 @@ vector, and the caption tells you how many more books to rate.
 
 ## 🚀 Getting started
 
+These steps are for the **website**.
+
 ### 1. Install
 ```bash
+cd streamlit_app
+python3.11 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
 `requirements.txt`:
 ```
-streamlit
-streamlit-keyup
+streamlit==1.69.0
+supabase
+Authlib>=1.3.2
 requests
 scikit-learn
 numpy
+streamlit-keyup
 pillow
-sentence-transformers
 ```
-TaleNook needs a recent Streamlit release that includes **Components v2**
+Nookd needs a recent Streamlit release that includes **Components v2**
 (`st.components.v2`). The live search bars (`streamlit-keyup`) and the hover star
 rating rely on it. If something doesn't show up, run `pip install -U streamlit`.
 
-**Machine learning dependencies.** `sentence-transformers` installs PyTorch. "For you" needs
-**`torch>=2.6`**, so if model loading fails on an older install, run:
-```bash
-pip install -U "torch>=2.6" sentence-transformers
-```
-If the terminal shows harmless `filelock ... Exception ignored` messages, `pip install -U filelock`
-removes them.
+**Machine learning:** the embedding model runs in Supabase (`embed-books`), so there is nothing
+extra to install or download.
 
-### 2. Add your Google Books API key (recommended)
-Without a key, Google Books shares a tiny public quota that's often used up. TaleNook
+### 2. Add your keys
+Without a key, Google Books shares a tiny public quota that's often used up. Nookd
 then falls back to Open Library, which works but has fewer covers and descriptions.
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/), create a project,
@@ -392,20 +409,36 @@ then falls back to Open Library, which works but has fewer covers and descriptio
 2. Create `.streamlit/secrets.toml`:
    ```toml
    GOOGLE_BOOKS_API_KEY = "your-key-here"
+
+   # Same values as in flutter_app/supabase.env.json
+   SUPABASE_URL = "your-supabase-url"
+   SUPABASE_PUBLISHABLE_KEY = "your-publishable-key"
+
+   # Optional: shows the "Continue with Google" button
+   [auth]
+   redirect_uri = "http://localhost:8501/oauth2callback"
+   cookie_secret = "a long random text"
+   client_id = "your-google-web-client-id"
+   client_secret = "your-google-client-secret"
+   server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+   expose_tokens = ["id"]
    ```
+   For Google sign-in, add the same `redirect_uri` to the web client in Google Cloud. To make a
+   `cookie_secret`, run `openssl rand -hex 32`.
 3. Keep this file private. It's listed in `.gitignore`, so it never goes to GitHub.
 
-You can also set the key as an environment variable named `GOOGLE_BOOKS_API_KEY`.
+You can also set the Google Books key as an environment variable named `GOOGLE_BOOKS_API_KEY`.
 
 ### 3. Run
 ```bash
 streamlit run app.py
 ```
 
-**First run of "For you":** the embedding model (`all-MiniLM-L6-v2`, about 90 MB) is downloaded
-once from Hugging Face and cached on your machine. Your books are then embedded and saved in
-the database, so later visits are fast. After the first download you can run fully offline with
-`HF_HUB_OFFLINE=1 streamlit run app.py`, which also hides the `HF_TOKEN` warning.
+### 4. Put it online
+The website runs on [Streamlit Community Cloud](https://share.streamlit.io) from the `main` branch,
+with `streamlit_app/app.py` as the main file and Python 3.12. Paste your `secrets.toml` into the
+app's **Secrets**, and change `redirect_uri` to `https://<your-site>.streamlit.app/oauth2callback`
+(add that address in Google Cloud too). Every push to `main` updates the site.
 
 ### Optional: pre-fill the catalog
 ```bash
@@ -421,12 +454,12 @@ instant from the start.
 ```
 streamlit_app/
 ├── app.py                  # Main page: header, settings, tabs, shelves, search
-├── config.py               # App name and taglines
+├── config.py               # App name, taglines and store links
 ├── import_catalog.py       # One-time catalog import from Open Library
 ├── requirements.txt
 ├── .streamlit/
 │   ├── config.toml         # Light theme colors
-│   └── secrets.toml        # Your Google Books key (not committed)
+│   └── secrets.toml        # Google Books, Supabase and Google sign-in keys (not committed)
 ├── assets/
 │   ├── styles.css          # Main styles
 │   ├── dark.css            # Dark mode overrides
@@ -436,25 +469,37 @@ streamlit_app/
 │   ├── book_page.py        # Book page with shelf pop-up and rating
 │   ├── star_input.py       # Hover-and-click half-star rating
 │   ├── search_dropdown.py  # Dropdown list of search results
-│   ├── result_card.py      # Search preview
-│   ├── rec_card.py         # Recommendation card
+│   ├── auth_page.py        # Sign in / create account
+│   ├── session_cookie.py   # Keeps you signed in after a refresh
+│   ├── feed.py             # "For you" tab
+│   ├── notes.py            # My notes
+│   ├── progress.py         # Reading progress
+│   ├── community.py        # Readers' notes and Share your thoughts
+│   ├── buy_card.py         # Get this book
+│   ├── nearby.py           # Nearby bookstores and libraries
+│   ├── location_button.py  # Asks the browser for your location
+│   ├── profile.py          # Profile tab
+│   ├── store_links.py      # App Store / Google Play badges
 │   ├── dashboard.py        # Stats, heatmap and charts
 │   ├── common.py           # Cover, stars and rating helpers
 │   ├── splash.py           # Welcome screen with a reading quote
 │   └── favicon.py
 ├── services/
-│   ├── db.py               # SQLite: catalog, shelf, reading log
+│   ├── db.py               # Supabase: shelves, notes, community; SQLite: search cache
 │   ├── book_search.py      # Local catalog → Google Books → Open Library
 │   ├── google_books.py     # Google Books API
 │   ├── book_details.py     # Descriptions (cached)
 │   ├── ratings.py          # Public ratings
 │   ├── recommend.py        # "For you": candidates, scoring, ranking, dedupe
-│   ├── embeddings.py       # Sentence embeddings (MiniLM), cached in SQLite
-│   ├── taste_model.py      # Taste vector + RidgeCV personal rating model
+│   ├── embeddings.py       # Embeddings and genres from the embed-books function
+│   ├── taste_model.py      # Taste vector, Ridge model, author/genre/note signals
+│   ├── auth.py             # Email and Google sign-in
+│   ├── supa.py             # Supabase connection
+│   ├── places.py           # Bookstores and libraries near you
 │   ├── stats.py            # Dashboard numbers
 │   └── i18n.py             # Translations (English / Korean)
-├── data/bookshelf.db       # Your books + cached embeddings (SQLite)
-└── tests/test_stats.py
+├── data/bookshelf.db       # Search cache (SQLite)
+└── tests/                  # test_stats, test_site, test_taste_model
 ```
 
 ---
@@ -494,5 +539,7 @@ python -m pytest tests
 - [Google Books API](https://developers.google.com/books): search, covers, descriptions, ratings
 - [Open Library](https://openlibrary.org/developers/api): fallback search, covers, descriptions,
   ratings and subjects for recommendations
-- [sentence-transformers / all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2):
-  book embeddings for "For you"
+- [gte-small](https://huggingface.co/Supabase/gte-small), run in Supabase: book embeddings for "For you"
+- [Hardcover](https://hardcover.app): genres and moods for "For you"
+- [Google Places](https://developers.google.com/maps/documentation/places/web-service): bookstores and
+  libraries near you

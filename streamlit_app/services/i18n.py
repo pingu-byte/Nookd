@@ -7,6 +7,9 @@ Shelf names are stored in English in the database and only translated on screen.
 
 import streamlit as st
 
+# English first (US and Canada). True brings the language choice back.
+KOREAN_ENABLED = False
+
 LANGUAGES = {"en": "English", "ko": "한국어"}
 
 KO = {
@@ -158,6 +161,10 @@ KO = {
     "My ratings": "내 평점 분포",
     "Most-read authors": "가장 많이 읽은 작가",
     "Finish a few books to see your top authors.": "책을 몇 권 다 읽으면 자주 읽은 작가가 보여요.",
+    # Website: store buttons
+    "Coming soon": "출시 예정",
+    "Get the app": "앱 다운로드",
+
     "Less": "적음",
     "More": "많음",
 }
@@ -166,7 +173,7 @@ TRANSLATIONS = {"ko": KO}
 
 
 def lang():
-    return st.session_state.get("lang", "en")
+    return st.session_state.get("lang", "en") if KOREAN_ENABLED else "en"
 
 
 def t(text, **values):

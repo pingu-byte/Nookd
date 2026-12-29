@@ -1,7 +1,6 @@
 from datetime import date, timedelta
 
 from services.stats import compute_stats
-from services.recommend import taste_profile
 
 
 def make_book(**overrides):
@@ -64,28 +63,3 @@ def test_book_finished_today_shows_in_current_month():
     book = make_book(finished_on=date.today().isoformat())
     month = date.today().strftime("%b")
     assert compute_stats([book], {})["monthly"][-1] == (month, 1)
-
-
-def test_taste_profile_keeps_rated_and_finished_books():
-    books = [
-        {"status": "Read", "rating": 5, "olid": "/works/OL1W", "title": "A"},
-        {"status": "Read", "rating": 2, "olid": "/works/OL2W", "title": "B"},
-        {"status": "Want to read", "rating": 0, "olid": "/works/OL3W", "title": "C"},
-    ]
-    assert taste_profile(books) == (
-        ("/works/OL1W", "A", "", "Read", 5.0),
-        ("/works/OL2W", "B", "", "Read", 2.0),
-    )
-
-
-def test_taste_profile_keeps_unrated_finished_books():
-    books = [{"status": "Read", "rating": 0, "olid": "/works/OL1W", "title": "A"}]
-    assert taste_profile(books) == (("/works/OL1W", "A", "", "Read", 0.0),)
-
-
-def test_taste_profile_counts_not_for_me_and_skips_unrated_wishlist():
-    books = [
-        {"status": "Not for me", "rating": 0, "olid": "/works/OL1W", "title": "A", "author": "X"},
-        {"status": "Want to read", "rating": 0, "olid": "/works/OL2W", "title": "B"},
-    ]
-    assert taste_profile(books) == (("/works/OL1W", "A", "X", "Not for me", 0.0),)

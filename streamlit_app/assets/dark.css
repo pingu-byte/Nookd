@@ -203,3 +203,26 @@ textarea::placeholder {
 [class*="st-key-feedpick_"] button { background: transparent !important; }
 [class*="st-key-feedpick_"] button p { color: #efe8dc !important; }
 [class*="st-key-feedpick_"] button:hover { background: rgba(239, 232, 220, 0.08) !important; }
+
+/* ---------- Sign-in, book page cards, community ---------- */
+.auth-title, .card-head, .card-title, .note-body, .rate-more { color: #f1e4d3 !important; }
+.auth-sub, .page-line, .page-line span:not(.card-title) { color: #a79f90 !important; }
+.page-line b { color: #d9a77c !important; }
+.note { border-left-color: #d9a77c; }
+.note.theirs { border-left-color: var(--sage); }
+.avatar { background: #d9a77c; color: #1c1a17; }
+
+[class*="st-key-bpon_"] button:disabled { background: #d9a77c !important; }
+[class*="st-key-bpto_"] button {
+    background: transparent !important;
+    border: 1px solid #d9a77c !important;
+}
+[class*="st-key-bpto_"] button p { color: #f1e4d3 !important; }
+
+[data-testid="stLinkButton"] a { background: #2a2621 !important; border-color: rgba(239, 232, 220, 0.3) !important; }
+[data-testid="stLinkButton"] a p, [data-testid="stLinkButton"] a span { color: #efe8dc !important; }
+.stButton > button[kind="tertiary"], .stButton > button[kind="tertiary"]:hover { background: transparent !important; }
+.stButton > button[kind="tertiary"] p, .stButton > button[kind="tertiary"] span { color: #d9a77c !important; }
+[data-testid="stToast"] { background: #2a2621 !important; }
+[data-testid="stToast"] * { color: #efe8dc !important; }
+[data-testid="stNumberInputContainer"] button { background: #2a2621 !important; color: #efe8dc !important; }

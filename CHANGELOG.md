@@ -1,6 +1,13 @@
 # Changelog
 
-## v7.0 (in progress)
+## v7.3
+- Renamed the app from Talenook to Nookd
+- Website: sign in with email or Google, using the same account and shelves as the app
+- Website: notes, reading progress, Community, Get this book, Nearby and Profile
+- Website: For you now uses the same model as the app
+- Website: "Coming soon" badges for the App Store and Google Play
+
+## v7.0 
 - Main page: "Reading progress" card with a one-line page update for books on Reading
 - For you page: Hardcover genres and moods in the embeddings
 - English only for the first release (US and Canada); Korean is hidden behind AppSettings.koreanEnabled

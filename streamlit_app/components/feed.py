@@ -1,100 +1,48 @@
 """For you, as a feed: grouped sections of recommended books.
 
-Sections:
-  "Because you read <book>"  recs closest to a book you rated highly
-  "More in <subject>"        extra picks from one of your top subjects
-  "More by <author>"         extra picks from an author you love
+Sections: Top picks, "Because you liked <book>", "More by <author>",
+"More in <genre>" and New authors, ranked like in the phone app.
 
-Each card: cover, title (click for the preview), author, your predicted
-rating, a shelf button (Want to read, ▾ for the other shelves) and stars.
+Under 8 ratings there's a "Rate more books" card instead.
 
 The feed is kept in session_state, so adding or rating a book updates its
 card in place instead of reshuffling the whole feed. "Refresh picks" builds
-a new feed from your latest shelf and ratings.
+a new feed from your latest shelf, ratings and notes.
 """
 
-import html
-import re
 import hashlib
+import html
 
 import streamlit as st
 
-from components.common import cover
-from components.result_card import book_preview
+from components.book_page import book_page
+from components.common import ICONS, cover
+from components.community import close_view
 from components.star_input import star_input
-from services import db
+from services import db, supa
 from services.i18n import t
-from services.recommend import recommend, taste_profile
-
-ICONS = {"Want to read": "🔖", "Reading": "📖", "Read": "✅", "Not for me": "🚫"}
-PER_SECTION = 2      # cards per section
-MAX_SECTIONS = 10
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def cached_recommendations(profile):
-    return recommend(profile)
+from services.recommend import rated_count, recommend
+from services.taste_model import MIN_RATINGS
 
 
 def _slug(book):
     return hashlib.md5(book["olid"].encode()).hexdigest()[:12]
 
 
-# ---------- Building the feed ----------
-
-def build_sections(recs):
-    """[(kind, label, books)] in feed order.
-
-    Recs are grouped by the liked book they're closest to. Each group keeps
-    its best PER_SECTION; the rest go to subject/author sections, so the feed
-    mixes "Because you read" with "More in" / "More by".
-    """
-    by_reason = {}
-    for b in recs:  # recs are ranked, so dict order = best section first
-        by_reason.setdefault(b["reason"], []).append(b)
-
-    because = [("because", r, books[:PER_SECTION]) for r, books in by_reason.items()]
-
-    extra = {}
-    for books in by_reason.values():
-        for b in books[PER_SECTION:]:
-            kind, label = b.get("source") or ("other", "")
-            extra.setdefault((kind, label), []).append(b)
-    more = [(k, label, books[:PER_SECTION]) for (k, label), books in extra.items() if k != "other"]
-    if ("other", "") in extra:
-        more.append(("other", "", extra[("other", "")][:PER_SECTION]))
-
-    # Alternate: because, more, because, more, ...
-    out = []
-    while because or more:
-        if because:
-            out.append(because.pop(0))
-        if more:
-            out.append(more.pop(0))
-    return out[:MAX_SECTIONS]
-
-
 def _load_feed():
     """(sections, info), built once and kept until Refresh picks."""
     if "feed" not in st.session_state:
-        books = db.list_books()
-        profile = taste_profile(books)
-        if not profile:
-            return None, None
-        owned = {b["olid"] for b in books}
-        with st.spinner(t("Finding books you might like...")):
-            recs, info = cached_recommendations(profile)
-        recs = [b for b in recs if b["olid"] not in owned]
-        st.session_state["feed"] = (build_sections(recs), info)
+        with st.spinner(t("Finding books you might like... The first time takes a little longer.")):
+            st.session_state["feed"] = recommend(supa.client(), db.list_books(), db.note_counts())
     return st.session_state["feed"]
 
 
 def refresh_feed():
-    cached_recommendations.clear()
     st.session_state.pop("feed", None)
 
 
 def open_feed_book(book):
+    close_view("feed")
     st.session_state["feed_open"] = book
 
 
@@ -104,33 +52,24 @@ def close_feed_book():
 
 # ---------- Shelf actions ----------
 
-def _shelf_row(book):
-    for b in db.list_books():
-        if b["olid"] == book["olid"]:
-            return b
-    return None
-
-
 def _set_shelf(book, status):
-    row = _shelf_row(book)
+    row = db.entry_for(book["olid"])
     if row is None:
         db.add_book(book, status)
         st.session_state["flash"] = t("Added “{title}” to {shelf}", title=book["title"], shelf=t(status))
     elif row["status"] != status:
-        db.update_book(row["id"], status, row["pages"], row["pages_read"], row["rating"], row["notes"])
+        db.move_book(row, status)
         st.session_state["flash"] = t("Moved to {shelf}", shelf=t(status))
 
 
 def _rate(book, rating):
     """Rating a book you haven't finished puts it on Read (like marking it read)."""
-    row = _shelf_row(book)
+    row = db.entry_for(book["olid"])
     if row is None:
         db.add_book(book, "Read")
-        row = _shelf_row(book)
-    status = row["status"]
-    if rating and status in ("Want to read", "To be read", "Reading"):
-        status = "Read"
-    db.update_book(row["id"], status, row["pages"], row["pages_read"], rating or None, row["notes"])
+    elif rating and row["status"] not in db.RATED_SHELVES:
+        db.move_book(row, "Read")
+    db.rate_book(db.entry_for(book["olid"]), rating)
 
 
 # ---------- UI ----------
@@ -138,7 +77,9 @@ def _rate(book, rating):
 def _header(kind, label):
     hl = f'<span class="feed-hl">{html.escape(label)}</span>'
     text = {
-        "because": t("Because you read {title}", title=hl),
+        "top": t("Top picks for you"),
+        "because": t("Because you liked {title}", title=hl),
+        "discover": t("New authors for you"),
         "subject": t("More in {subject}", subject=hl),
         "author": t("More by {author}", author=hl),
     }.get(kind, t("More picks for you"))
@@ -199,19 +140,11 @@ def feed_card(book, row):
 
 def _how_picked(info):
     with st.expander(t("How these are picked")):
-        if info["mode"] == "model":
+        if "loo_mae" in info:
             st.caption(t(
                 "Ranked by a model trained on your {n} ratings (typical error ±{mae:.1f}★).",
                 n=info["n_rated"], mae=info["loo_mae"],
             ))
-        elif info["n_rated"] < info["min_ratings"]:
-            st.caption(t(
-                "Ranked by similarity to books you've rated. Rate {k} more to see predicted ratings.",
-                k=info["min_ratings"] - info["n_rated"],
-            ))
-        else:
-            st.caption(t("Ranked by similarity. Predicted ratings appear once they beat a simple guess."))
-        if "loo_mae" in info:
             st.caption(t(
                 "Ridge regression on 384-dim text embeddings · {n} rated books · α = {alpha:.3g}",
                 n=info["n_rated"], alpha=info["alpha"],
@@ -220,28 +153,57 @@ def _how_picked(info):
                 "Leave-one-out error: {mae:.2f}★ (always guessing your average: {base:.2f}★)",
                 mae=info["loo_mae"], base=info["baseline_mae"],
             ))
+        else:
+            st.caption(t("Ranked by similarity. Predicted ratings appear once they beat a simple guess."))
+        st.caption(t("Authors and genres you rate highly, and books you write notes in, count a little extra."))
+
+
+def _go_rate():
+    st.session_state["open_book"] = None
+    st.session_state["open_shelf"] = "Read"
+    st.session_state["main_tabs"] = t("📚 My Bookshelf")
+
+
+def _rate_more_card(rated):
+    with st.container(border=True, key="rate_more"):
+        st.markdown(
+            f'<div class="rate-more"><div class="rate-icon">✨</div>'
+            f'<div class="card-title">{t("Rate more books")}</div>'
+            f'<div>{t("Rate books you have read, and picks made for your taste will show up here.")}</div>'
+            f'<div class="pbar"><div style="width:{rated / MIN_RATINGS * 100:.0f}%"></div></div>'
+            f'<div class="meta">{rated} / {MIN_RATINGS}</div></div>',
+            unsafe_allow_html=True,
+        )
+        with st.container(horizontal=True, horizontal_alignment="center", key="rate_more_btn"):
+            st.button(t("Rate books"), key="go_rate", icon=":material/star:", on_click=_go_rate)
 
 
 def recs_tab():
     with st.container(key="feed"):
-        shelf = {b["olid"]: b for b in db.list_books()}
-
-        # A title was clicked: show its preview
         opened = st.session_state.get("feed_open")
         if opened:
-            st.button(t("← Back to For you"), key="feed_back", on_click=close_feed_book)
-            book_preview(opened, opened["olid"] in shelf)
+            book_page(opened, close_feed_book, "feed", t("← Back to For you"))
             return
 
-        sections, info = _load_feed()
-        if sections is None:
-            st.info(t("Rate a few books you've read and picks for you will show up here."))
+        rated = rated_count(db.list_books())
+        if rated < MIN_RATINGS:
+            refresh_feed()
+            _rate_more_card(rated)
+            return
+
+        try:
+            sections, info = _load_feed()
+        except Exception as error:
+            print(f"For you failed: {error!r}")
+            st.info(t("Could not load picks for you."))
+            st.button(t("Try again"), key="feed_retry", on_click=refresh_feed)
             return
         if not sections:
             st.info(t("No new recommendations right now."))
             st.button(t("Try again"), key="feed_retry", on_click=refresh_feed)
             return
 
+        shelf = {b["olid"]: b for b in db.list_books()}
         for i, (kind, label, books) in enumerate(sections):
             with st.container(border=True, key=f"feedsec_{i}"):
                 _header(kind, label)

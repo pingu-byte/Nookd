@@ -1,7 +1,11 @@
+import html
 
 import streamlit as st
 
 from services.i18n import t
+
+ICONS = {"Want to read": "🔖", "Reading": "📖", "Read": "✅", "Not for me": "🚫"}
+
 
 def cover(url):
     """Display a book cover or a placeholder if unavailable."""
@@ -12,6 +16,7 @@ def cover(url):
             '<div class="no-cover">📘</div>',
             unsafe_allow_html=True,
         )
+
 
 def stars(n):
     """Display a five-star rating; fractions (4.5, 3.9) fill part of a star."""
@@ -26,4 +31,7 @@ def stars(n):
         "</span>"
     )
 
-RATING_STEPS = [x / 2 for x in range(11)]
+
+def plain(text):
+    """Text someone typed, as safe HTML with its line breaks kept."""
+    return html.escape(text).replace("\n", "<br>")

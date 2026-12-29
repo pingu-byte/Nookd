@@ -9,11 +9,11 @@ import streamlit as st
 
 from config import APP_NAME, TAGLINE, SUBTAGLINE
 
-ASSETS = Path(__file__).resolve().parent.parent / "assets" / "images" / "talenook"
+ASSETS = Path(__file__).resolve().parent.parent / "assets" / "images" / "nookd"
 
 def _logo_uri():
     data = base64.b64encode(
-        (ASSETS / "Talenook-noBuffer.png").read_bytes()
+        (ASSETS / "FullLogo_Transparent_NoBuffer.png").read_bytes()
     ).decode()
     return f"data:image/png;base64,{data}"
 

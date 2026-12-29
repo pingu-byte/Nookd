@@ -1,20 +1,26 @@
+"""One book's page: the same for a book on your shelf and a search result."""
+
 import html
 
 import streamlit as st
 
-from components.common import stars
+from components.buy_card import buy_card
+from components.common import ICONS, stars
+from components.community import SHELVES as COMMUNITY_SHELVES
+from components.community import close_view, community_card, community_view, open_view
+from components.notes import notes_section
+from components.progress import progress
 from components.star_input import star_input
 
 from services import db
-from services.book_details import get_description
+from services.book_details import get_description, get_details
 from services.i18n import t
 from services.ratings import public_rating
 
-ICONS = {"Want to read": "🔖", "Reading": "📖", "Read": "✅", "Not for me": "🙅"}
-
 
 def open_book(book):
-    """Button callback: show this book's page."""
+    """Button callback: show this book's page on My Bookshelf."""
+    close_view("shelf")
     st.session_state["open_book"] = dict(book)
 
 
@@ -22,45 +28,76 @@ def close_book():
     st.session_state["open_book"] = None
 
 
-def shelf_dialog(book):
-    """Pop-up listing every shelf; the current one is marked."""
-    st.dialog(t("Choose a shelf"))(_shelf_choices)(book)
+def _set_shelf(book, entry, status):
+    if entry:
+        db.move_book(entry, status)
+        st.session_state["flash"] = t("Moved to {shelf}", shelf=t(status))
+    else:
+        db.add_book(book, status)
+        st.session_state["flash"] = t("Added “{title}” to {shelf}", title=book["title"], shelf=t(status))
 
 
-def _shelf_choices(book):
-    for status in db.STATUSES:
-        current = status == book["status"]
-        if st.button(
-            f"{ICONS.get(status, '')} {t(status)}" + ("  ✓" if current else ""),
-            key=f"dlg_{status}",
-            use_container_width=True,
-            disabled=current,
-        ):
-            _save(book, status=status)
-            st.session_state["flash"] = t("Moved to {shelf}", shelf=t(status))
-            st.rerun()
+def _remove(entry):
+    db.delete_book(entry["id"])
+    st.session_state["flash"] = t("Removed from your shelves.")
 
 
-def _save(book, **changes):
-    """Save new shelf/rating for a book on the shelf, keeping everything else."""
-    b = {**book, **changes}
-    db.update_book(b["id"], b["status"], b["pages"], b["pages_read"],
-                   b["rating"], b["notes"])
+def _your_shelf(book, entry, where):
+    """Pick a shelf, rate it, or remove it."""
+    with st.container(border=True, key=f"bpshelf_{where}"):
+        st.markdown(f'<div class="card-head">{t("On your shelf") if entry else t("Add to a shelf")}</div>',
+                    unsafe_allow_html=True)
+        with st.container(horizontal=True, key=f"bpshelves_{where}"):
+            for status in db.STATUSES:
+                current = bool(entry) and entry["status"] == status
+                st.button(f"{ICONS[status]} {t(status)}" + ("  ✓" if current else ""),
+                          key=f"bp{'on' if current else 'to'}_{status}_{where}",
+                          disabled=current, on_click=_set_shelf, args=(book, entry, status))
+        if entry and entry["status"] in db.RATED_SHELVES:
+            current = entry["rating"]
+            st.caption(t("Your rating: {r}", r=f"{current:g} ★" if current else t("not rated yet")))
+            picked = star_input(current, key=f"bp_rating_{where}_{entry['id']}", size=34, align="left")
+            if picked is not None and picked != current:
+                db.rate_book(entry, float(picked))
+                st.rerun()
+        if entry:
+            st.button(t("Remove"), key=f"bp_remove_{where}", icon=":material/delete:",
+                      type="tertiary", on_click=_remove, args=(entry,))
 
 
-def book_page(book):
-    """Book introduction: cover banner, title, ratings, shelf, description."""
-    # Reload from the database so shelf/rating changes show right away
-    if book.get("id"):
-        book = db.get_book(book["id"])
-        if book is None:  # removed from the shelf meanwhile
-            close_book()
-            st.rerun()
+def _facts(book, details):
+    rows = [
+        (t("Published"), details.get("published") or book.get("year")),
+        (t("Publisher"), details.get("publisher")),
+        (t("Pages"), book.get("pages") or details.get("pages")),
+        (t("Language"), (details.get("language") or "").upper()),
+        ("ISBN", details.get("isbn")),
+    ]
+    body = "".join(
+        f"<div><b>{label}</b><span>{html.escape(str(value))}</span></div>"
+        for label, value in rows if value
+    )
+    tags = "".join(f'<span class="tag">{html.escape(s)}</span>' for s in details.get("subjects") or ())
+    st.markdown(f'<div class="facts">{body}</div><div class="tags">{tags}</div>', unsafe_allow_html=True)
 
-    st.button(t("← Back"), key="book_page_back", on_click=close_book)
+
+def book_page(book, on_back, where, back_label=None):
+    """`where` is the tab it's shown in, so two open books never clash."""
+    entry = db.entry_for(book["olid"])
+    book = {**book, **(entry or {})}
+
+    if open_view(where):
+        if entry and entry["status"] in COMMUNITY_SHELVES:
+            community_view(entry, where)
+            return
+        close_view(where)
+
+    st.button(back_label or t("← Back"), key=f"book_page_back_{where}", on_click=on_back)
+    with st.spinner(t("Loading details...")):
+        details = get_details(book)
 
     # ---- Cover banner ----
-    if book["cover_url"]:
+    if book.get("cover_url"):
         cover_html = f'<img src="{html.escape(book["cover_url"])}" alt="">'
     else:
         cover_html = '<div class="bp-nocover">📘</div>'
@@ -75,7 +112,8 @@ def book_page(book):
     )
     st.markdown(
         f'<div class="bp-title">{html.escape(book["title"])}</div>'
-        f'<div class="bp-author">{t("by {author}", author=html.escape(book["author"] or t("Unknown author")))}</div>'
+        + (f'<div class="bp-meta">{html.escape(details["subtitle"])}</div>' if details.get("subtitle") else "")
+        + f'<div class="bp-author">{t("by {author}", author=html.escape(book["author"] or t("Unknown author")))}</div>'
         + (f'<div class="bp-meta">{meta}</div>' if meta else ""),
         unsafe_allow_html=True,
     )
@@ -99,28 +137,19 @@ def book_page(book):
 
     st.markdown('<hr class="bp-rule">', unsafe_allow_html=True)
 
-    if book.get("id"):
-        # ---- Shelf button (opens a pop-up) ----
-        _, mid, _ = st.columns([1, 2, 1])
-        with mid:
-            if st.button(
-                f"{ICONS.get(book['status'], '')} {t(book['status'])}  ▾",
-                key="bp_shelf_btn",
-                use_container_width=True,
-            ):
-                shelf_dialog(book)
+    _your_shelf(book, entry, where)
 
-        # ---- Your rating: hover and click the stars ----
-        current = float(book["rating"] or 0)
-        picked = star_input(current, key=f"bp_rating_{book['id']}", size=36)
-        if picked is not None and picked != current:
-            _save(book, rating=float(picked))
-            st.rerun()
-        st.markdown(
-                        f'<div class="bp-yours">{t("Your rating: {r}", r=f"{current:g} ★" if current else t("not rated yet"))}</div>',
-            unsafe_allow_html=True,
-        )
-        st.markdown('<hr class="bp-rule">', unsafe_allow_html=True)
+    if entry and entry["status"] == "Reading":
+        with st.container(border=True, key=f"bpprogress_{where}"):
+            st.markdown(f'<div class="card-head">{t("Reading progress")}</div>', unsafe_allow_html=True)
+            progress(entry, f"page_{where}")
+
+    if entry:
+        notes_section(entry, where)
+
+    # Only for books you might still buy
+    if not entry or entry["status"] == "Want to read":
+        buy_card(book, details.get("isbn"), where)
 
     # ---- Description ----
     st.markdown(f"#### {t('About this book')}")
@@ -130,3 +159,7 @@ def book_page(book):
         st.markdown(description.replace("$", "\\$"))
     else:
         st.caption(t("No description available for this book."))
+    _facts(book, details)
+
+    if entry and entry["status"] in COMMUNITY_SHELVES:
+        community_card(where)
